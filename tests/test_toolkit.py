@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -209,3 +209,103 @@ class LedgerAndCLITests(unittest.TestCase):
             self.assertCountEqual((result.result() for result in results), ["recorded", "payments exceed the invoice total"])
         with open_ledger(self.db) as ledger:
             self.assertEqual(ledger.get("DEMO-001").balance(DUE), D("89.44"))
+
+    def test_monthly_preview_and_run_preserve_the_schedule_anchor(self):
+        self.invoke("import-csv", str(SAMPLE))
+        self.invoke("recurring", "add", "STUDIO", "DEMO-001", "--start", "2028-01-31", "--terms", "15")
+
+        preview = self.invoke("recurring", "preview", "--through", "2028-03-31")
+        self.assertIn("Would create 3", preview)
+        self.assertIn("STUDIO-2028-01\t2028-01-31\t2028-02-15", preview)
+        self.assertIn("STUDIO-2028-02\t2028-02-29\t2028-03-15", preview)
+        self.assertIn("STUDIO-2028-03\t2028-03-31\t2028-04-15", preview)
+        self.assertNotIn("STUDIO-2028", self.invoke("list", "--as-of", "2028-03-31"))
+        self.assertIn("15\t2028-01-31", self.invoke("recurring", "list"))
+
+        self.assertIn("Created 3", self.invoke("recurring", "run", "--through", "2028-03-31"))
+        self.assertIn("Created 0", self.invoke("recurring", "run", "--through", "2028-03-31"))
+        self.assertIn("15\t2028-04-30", self.invoke("recurring", "list"))
+        with open_ledger(self.db) as ledger:
+            source = ledger.get("DEMO-001")
+            generated = ledger.get("STUDIO-2028-02")
+        self.assertEqual(generated, replace(
+            source, number="STUDIO-2028-02", issued=date(2028, 2, 29), due=date(2028, 3, 15), payments=(),
+        ))
+        pdf = self.root / "recurring.pdf"
+        self.invoke("pdf", generated.number, str(pdf))
+        self.assertEqual(PdfReader(pdf).metadata.title, "Invoice STUDIO-2028-02")
+
+    def test_a_recurring_run_rolls_back_on_a_number_collision(self):
+        self.invoke("import-csv", str(SAMPLE))
+        self.invoke("recurring", "add", "STUDIO", "DEMO-001", "--start", "2026-01-31", "--terms", "0")
+        with open_ledger(self.db, write=True) as ledger:
+            ledger.add(sample_invoice(number="STUDIO-2026-03"))
+        self.assertIn("already in use", self.invoke("recurring", "preview", "--through", "2026-03-31", expected=1))
+        self.assertIn("already exists", self.invoke("recurring", "run", "--through", "2026-03-31", expected=1))
+        self.assertIn("0\t2026-01-31", self.invoke("recurring", "list"))
+        self.assertNotIn("STUDIO-2026-01", self.invoke("list", "--as-of", "2026-03-31"))
+        self.assertNotIn("STUDIO-2026-02", self.invoke("list", "--as-of", "2026-03-31"))
+
+    def test_stopped_schedules_preserve_generated_invoices(self):
+        self.invoke("import-csv", str(SAMPLE))
+        self.invoke("recurring", "add", "STUDIO", "DEMO-001", "--start", "2026-01-31", "--terms", "0")
+        self.invoke("recurring", "run", "--through", "2026-02-01")
+        self.invoke("recurring", "stop", "STUDIO")
+        self.assertIn("inactive", self.invoke("recurring", "list"))
+        self.assertIn("Created 0", self.invoke("recurring", "run", "--through", "2026-03-31"))
+        self.assertIn("STUDIO-2026-01", self.invoke("list", "--as-of", "2026-03-31"))
+
+    def test_invalid_monthly_schedules_are_rejected(self):
+        self.invoke("import-csv", str(SAMPLE))
+        prefix = ("recurring", "add")
+        self.assertIn("schedule name", self.invoke(*prefix, "bad/name", "DEMO-001", "--start", str(DUE), "--terms", "0", expected=1))
+        self.assertIn("was not found", self.invoke(*prefix, "STUDIO", "MISSING", "--start", str(DUE), "--terms", "0", expected=1))
+        self.assertIn("zero days or more", self.invoke(*prefix, "STUDIO", "DEMO-001", "--start", str(DUE), "--terms", "-1", expected=1))
+        self.assertIn("supported calendar", self.invoke(*prefix, "STUDIO", "DEMO-001", "--start", str(date.max), "--terms", "1", expected=1))
+
+    def test_concurrent_runs_create_one_invoice_per_period(self):
+        self.invoke("import-csv", str(SAMPLE))
+        self.invoke("recurring", "add", "STUDIO", "DEMO-001", "--start", str(DUE), "--terms", "15")
+        ready = Barrier(2, timeout=5)
+
+        def generate():
+            ready.wait()
+            with open_ledger(self.db, write=True) as ledger:
+                return [invoice.number for invoice in ledger.recurring_invoices(DUE, create=True)]
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            runs = [executor.submit(generate) for _ in range(2)]
+            self.assertCountEqual((tuple(run.result()) for run in runs), [(), ("STUDIO-2026-01",)])
+
+    def test_aging_groups_overdue_day_boundaries_by_currency(self):
+        as_of = date(2026, 6, 1)
+        with open_ledger(self.db, write=True) as ledger:
+            for index, days_overdue in enumerate((-1, 0, 1, 30, 31, 60, 61, 90, 91)):
+                ledger.add(sample_invoice(
+                    number=f"USD-{index}", due=as_of - timedelta(days=days_overdue), tax_rate=D("0"),
+                    items=(Item("Service", D("1"), D("10")),),
+                ))
+            ledger.add(sample_invoice(number="EUR-1", currency="EUR", due=as_of))
+        report = self.invoke("aging", "--as-of", str(as_of))
+        self.assertIn("USD\t20.00\t20.00\t20.00\t20.00\t10.00\t90.00", report)
+        self.assertIn("EUR\t189.44\t0.00\t0.00\t0.00\t0.00\t189.44", report)
+
+    def test_aging_uses_only_issued_invoices_and_payments_as_of_the_report(self):
+        self.invoke("import-csv", str(SAMPLE))
+        self.invoke("pay", "DEMO-001", "139.44", "--date", "2026-01-22")
+        self.invoke("pay", "DEMO-002", "100.00", "--date", "2026-01-22")
+        self.assertIn("No open invoices", self.invoke("aging", "--as-of", "2026-01-01"))
+        self.assertIn("USD\t100.00\t139.44\t0.00\t0.00\t0.00\t239.44", self.invoke("aging", "--as-of", str(LATE)))
+        self.assertIn("No open invoices", self.invoke("aging", "--as-of", "2026-01-22"))
+
+    def test_reminder_uses_outstanding_balance_and_rejects_ineligible_invoices(self):
+        self.invoke("import-csv", str(SAMPLE))
+        self.assertIn("no overdue balance", self.invoke("reminder", "DEMO-001", "--as-of", str(DUE), expected=1))
+        draft = self.invoke("reminder", "DEMO-001", "--as-of", str(LATE))
+        self.assertIn("Subject: Payment reminder for invoice DEMO-001", draft)
+        self.assertIn("Hello Sample Workshop", draft)
+        self.assertIn("due on 2026-01-20", draft)
+        self.assertIn("received USD 50.00", draft)
+        self.assertIn("outstanding balance as of 2026-01-21 is USD 139.44", draft)
+        self.invoke("pay", "DEMO-001", "139.44", "--date", str(LATE))
+        self.assertIn("no overdue balance", self.invoke("reminder", "DEMO-001", "--as-of", str(LATE), expected=1))

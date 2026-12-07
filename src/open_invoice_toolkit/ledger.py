@@ -9,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from .models import Invoice, Item, Payment
+from .recurring import MonthlySchedule
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS invoices (
@@ -35,6 +36,13 @@ CREATE TABLE IF NOT EXISTS payments (
     amount TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS payments_by_invoice ON payments(invoice_number, paid_on, id);
+CREATE TABLE IF NOT EXISTS recurring_schedules (
+    name TEXT PRIMARY KEY NOT NULL,
+    source_number TEXT NOT NULL REFERENCES invoices(number),
+    starts_on TEXT NOT NULL,
+    terms_days INTEGER NOT NULL CHECK (terms_days >= 0),
+    next_issue TEXT
+);
 """
 
 
@@ -80,6 +88,56 @@ class Ledger:
         for row in self.db.execute("SELECT * FROM invoices ORDER BY due, number"):
             yield self._load(row)
 
+    def add_schedule(self, schedule: MonthlySchedule) -> None:
+        source = self.get(schedule.source_number)
+        first = schedule.make_invoice(source, schedule.starts_on)
+        self._check_recurring_number(first.number)
+        cursor = self.db.execute(
+            """INSERT INTO recurring_schedules (name, source_number, starts_on, terms_days, next_issue)
+               VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO NOTHING""",
+            (schedule.name, source.number, schedule.starts_on.isoformat(), schedule.terms_days, first.issued.isoformat()),
+        )
+        if not cursor.rowcount:
+            raise ValueError(f"schedule {schedule.name!r} already exists")
+
+    def schedules(self) -> Iterator[tuple[MonthlySchedule, date | None]]:
+        for row in self.db.execute("SELECT * FROM recurring_schedules ORDER BY name"):
+            schedule = MonthlySchedule(
+                row["name"], row["source_number"], date.fromisoformat(row["starts_on"]), row["terms_days"],
+            )
+            next_issue = date.fromisoformat(row["next_issue"]) if row["next_issue"] else None
+            yield schedule, next_issue
+
+    def stop_schedule(self, name: str) -> None:
+        cursor = self.db.execute("UPDATE recurring_schedules SET next_issue = NULL WHERE name = ?", (name,))
+        if not cursor.rowcount:
+            raise ValueError(f"schedule {name!r} was not found")
+
+    def _check_recurring_number(self, invoice_number: str) -> None:
+        if self.db.execute("SELECT 1 FROM invoices WHERE number = ?", (invoice_number,)).fetchone():
+            raise ValueError(f"recurring invoice number {invoice_number!r} is already in use")
+
+    def recurring_invoices(self, through: date, *, create: bool) -> list[Invoice]:
+        invoices = []
+        for schedule, issued in list(self.schedules()):
+            if issued is None or issued > through:
+                continue
+            source = self.get(schedule.source_number)
+            while issued is not None and issued <= through:
+                invoice = schedule.make_invoice(source, issued)
+                if create:
+                    self.add(invoice)
+                else:
+                    self._check_recurring_number(invoice.number)
+                invoices.append(invoice)
+                issued = schedule.next_after(issued)
+            if create:
+                self.db.execute(
+                    "UPDATE recurring_schedules SET next_issue = ? WHERE name = ?",
+                    (issued.isoformat() if issued else None, schedule.name),
+                )
+        return invoices
+
     def _load(self, row: sqlite3.Row) -> Invoice:
         invoice_number = row["number"]
         items = self.db.execute(
@@ -106,6 +164,6 @@ def open_ledger(path: Path, *, write: bool = False) -> Iterator[Ledger]:
         db.execute("PRAGMA foreign_keys = ON")
         db.executescript(SCHEMA)
         with db:
-            # Acquire the write lock before checking the balance to serialize concurrent payments.
+            # Lock before reading balances or schedule positions that a write depends on.
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield Ledger(db)

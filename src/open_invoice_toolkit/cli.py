@@ -12,6 +12,8 @@ from .csv_io import read_invoices, write_invoices
 from .ledger import Ledger, open_ledger
 from .models import Invoice, Item, Payment, decimal_text, iso_date, parse_decimal
 from .pdf import invoice_pdf
+from .recurring import MonthlySchedule
+from .reports import AGING_COLUMNS, aging_balances, reminder_draft
 
 
 def _date(value: str) -> date:
@@ -106,6 +108,53 @@ def _export(args: argparse.Namespace, ledger: Ledger) -> None:
     _write_output(args.file, stream.getvalue().encode("utf-8"))
 
 
+def _recurring_add(args: argparse.Namespace, ledger: Ledger) -> str:
+    schedule = MonthlySchedule(args.name, args.source, args.start, args.terms)
+    ledger.add_schedule(schedule)
+    return f"Added monthly schedule {schedule.name} (first issue: {schedule.starts_on})"
+
+
+def _recurring_list(args: argparse.Namespace, ledger: Ledger) -> str:
+    lines = ["Name\tSource invoice\tStarts on\tTerms (days)\tNext issue"]
+    for schedule, next_issue in ledger.schedules():
+        lines.append(
+            f"{schedule.name}\t{schedule.source_number}\t{schedule.starts_on}\t"
+            f"{schedule.terms_days}\t{next_issue or 'inactive'}"
+        )
+    return "\n".join(lines)
+
+
+def _recurring_stop(args: argparse.Namespace, ledger: Ledger) -> str:
+    ledger.stop_schedule(args.name)
+    return f"Stopped schedule {args.name}"
+
+
+def _recurring_run(args: argparse.Namespace, ledger: Ledger) -> str:
+    invoices = ledger.recurring_invoices(args.through, create=args.write)
+    verb = "Created" if args.write else "Would create"
+    lines = [f"{verb} {len(invoices)} recurring invoice(s) through {args.through}"]
+    lines.extend(
+        f"{invoice.number}\t{invoice.issued}\t{invoice.due}\t{invoice.currency} {invoice.total:.2f}"
+        for invoice in invoices
+    )
+    return "\n".join(lines)
+
+
+def _aging(args: argparse.Namespace, ledger: Ledger) -> str:
+    totals = aging_balances(ledger.all(), args.as_of)
+    if not totals:
+        return f"No open invoices as of {args.as_of}"
+    lines = ["\t".join(("Currency", *AGING_COLUMNS, "Total"))]
+    for currency, balances in sorted(totals.items()):
+        amounts = "\t".join(f"{amount:.2f}" for amount in (*balances, sum(balances)))
+        lines.append(f"{currency}\t{amounts}")
+    return "\n".join(lines)
+
+
+def _reminder(args: argparse.Namespace, ledger: Ledger) -> str:
+    return reminder_draft(ledger.get(args.number), args.as_of)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="open-invoice", description="Manage a local invoice ledger.")
     parser.add_argument("--db", type=Path, default=Path("invoices.sqlite3"), help="SQLite file (default: invoices.sqlite3)")
@@ -139,6 +188,34 @@ def _parser() -> argparse.ArgumentParser:
         listing = commands.add_parser(name, help=help_text)
         listing.add_argument("--as-of", type=_date, default=date.today(), help="reporting date, defaults to today")
         listing.set_defaults(run=_list)
+
+    aging = commands.add_parser("aging", help="summarize outstanding balances by currency and days overdue")
+    aging.add_argument("--as-of", type=_date, default=date.today(), help="reporting date, defaults to today")
+    aging.set_defaults(run=_aging)
+
+    reminder = commands.add_parser("reminder", help="draft a payment reminder for an overdue invoice")
+    reminder.add_argument("number")
+    reminder.add_argument("--as-of", type=_date, default=date.today(), help="balance date, defaults to today")
+    reminder.set_defaults(run=_reminder)
+
+    recurring = commands.add_parser("recurring", help="manage monthly invoice schedules")
+    schedules = recurring.add_subparsers(dest="recurring_command", required=True)
+    schedule_add = schedules.add_parser("add", help="schedule copies of an existing invoice")
+    schedule_add.add_argument("name", help="unique name and prefix for generated invoice numbers")
+    schedule_add.add_argument("source", help="invoice number to use as a template")
+    schedule_add.add_argument("--start", type=_date, required=True, help="first issue date in YYYY-MM-DD format")
+    schedule_add.add_argument("--terms", type=int, required=True, help="number of days from issue date to due date")
+    schedule_add.set_defaults(run=_recurring_add, write=True)
+
+    schedules.add_parser("list", help="list schedules and their next issue dates").set_defaults(run=_recurring_list)
+    stop = schedules.add_parser("stop", help="permanently stop a schedule")
+    stop.add_argument("name")
+    stop.set_defaults(run=_recurring_stop, write=True)
+
+    for name, help_text in (("preview", "preview invoices due for generation"), ("run", "create due recurring invoices")):
+        command = schedules.add_parser(name, help=help_text)
+        command.add_argument("--through", type=_date, default=date.today(), help="last issue date to include, defaults to today")
+        command.set_defaults(run=_recurring_run, write=name == "run")
 
     pdf = commands.add_parser("pdf", help="generate an invoice PDF")
     pdf.add_argument("number")

@@ -43,6 +43,33 @@ Repeat `--item` for each line. `pay` records each payment separately and rejects
 
 Enter decimal amounts with a dot. Each quantity can have up to three decimal places. The toolkit rounds each line amount to two decimals using round-half-up, sums the rounded lines, and applies the tax percentage once to that subtotal. Tax is rounded the same way. Use currencies with two decimal places. The built-in PDF fonts support Western European text.
 
+## Repeat invoices monthly
+
+Turn an existing invoice into a schedule by choosing a name, a first issue date, and the number of days from issue to payment due.
+
+```sh
+open-invoice recurring add STUDIO DEMO-001 --start 2026-01-31 --terms 15
+open-invoice recurring list
+open-invoice recurring preview --through 2026-02-28
+open-invoice recurring run --through 2026-02-28
+open-invoice show STUDIO-2026-02
+```
+
+The first run creates `STUDIO-2026-01` and `STUDIO-2026-02` with the source invoice's line items, parties, currency, and tax rate. Each new invoice has its own due date and starts with an empty payment history. When a month is shorter than the scheduled day, the invoice uses that month's last day and returns to the scheduled day in the next month that has it.
+
+Run the command whenever you want to generate invoices. It catches up through the chosen date, which defaults to today. Repeating a run through the same date creates zero duplicate invoices. If an invoice number is already in use, that run rolls back. Use `open-invoice recurring stop STUDIO` to end future generation for a schedule. Previously generated invoices remain available.
+
+## Review outstanding balances and draft reminders
+
+```sh
+open-invoice aging --as-of 2026-01-21
+open-invoice reminder DEMO-001 --as-of 2026-01-21
+```
+
+The aging report totals open balances separately for each currency and groups them into current, 1-30, 31-60, 61-90, and 91+ days overdue. The due date itself is current. Payments dated after the reporting date are excluded from the balance calculation.
+
+The reminder command prints a subject and message you can review, copy, and send to the customer. It uses the remaining balance on the chosen date and requires an overdue invoice with a positive balance. Both commands default to today.
+
 ## Import and export CSV
 
 ```sh
@@ -65,6 +92,8 @@ type,number,seller,customer,issued,due,currency,tax_rate,description,quantity,un
 | `payment` | `paid_on`, `amount` |
 
 Start each group with an `invoice` row, followed by at least one `item` row and any `payment` rows for the same number. Leave unused cells empty. Dates use `YYYY-MM-DD` and tax rates are percentages such as `8.25`. The import is all-or-nothing. An invalid row or duplicate invoice number rolls back the file's changes. Use a new output filename for each PDF or CSV export.
+
+CSV exports include generated invoices and their payments. Keep a copy of the SQLite database if you also need to restore recurring schedules and their next issue dates.
 
 ## Run the tests
 
