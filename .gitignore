@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local invoice data and generated files
+*.sqlite*
+*.db
+*.db-*
+*.pdf
+*.csv
+!examples/sample-invoices.csv

@@ -1,0 +1,7 @@
+type,number,seller,customer,issued,due,currency,tax_rate,description,quantity,unit_price,paid_on,amount
+invoice,DEMO-001,Example Studio,Sample Workshop,2026-01-05,2026-01-20,USD,8.25,,,,,
+item,DEMO-001,,,,,,,Design consultation,2,75.00,,
+item,DEMO-001,,,,,,,Printed proof,1,25.00,,
+payment,DEMO-001,,,,,,,,,,2026-01-15,50.00
+invoice,DEMO-002,Example Studio,Illustration Lab,2026-01-10,2026-01-24,USD,0,,,,,
+item,DEMO-002,,,,,,,Illustration,1,100.00,,
